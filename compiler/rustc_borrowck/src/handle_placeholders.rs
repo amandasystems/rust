@@ -90,9 +90,9 @@ impl PlaceholderReachability {
 pub(crate) struct RegionTracker {
     reachable_placeholders: Option<PlaceholderReachability>,
 
-    /// The largest universe nameable from this SCC. It is the smallest nameable
-    /// universes of all existential regions reachable from it.
-    max_nameable_universe: (UniverseIndex, RegionVid),
+    /// The largest universe nameable from this SCC.
+    /// It is the smallest maximum universe of any reachable region.
+    min_max_nameable_universe: UniverseIndex,
 
     /// The representative Region Variable Id for this SCC. Small Rvids are
     /// preferred.
@@ -110,7 +110,7 @@ impl RegionTracker {
 
         Self {
             reachable_placeholders,
-            max_nameable_universe: (definition.universe, rvid),
+            min_max_nameable_universe: definition.universe,
             representative: Representative::new(rvid, definition),
         }
     }
@@ -119,7 +119,7 @@ impl RegionTracker {
     /// max-nameable-universe of any reachable region, or
     /// `max_nameable(r) = min (max_nameable(r') for r' reachable from r)`
     pub(crate) fn max_nameable_universe(self) -> UniverseIndex {
-        self.max_nameable_universe.0
+        self.min_max_nameable_universe
     }
 
     pub(crate) fn max_placeholder_universe_reached(self) -> UniverseIndex {
@@ -138,7 +138,7 @@ impl RegionTracker {
         // of `other`. This only exists to avoid errors in case that scc already
         // depends on a placeholder it cannot name itself.
         self.max_nameable_universe().can_name(other.max_nameable_universe())
-            || other.placeholders_can_be_named_by(self.max_nameable_universe.0)
+            || other.placeholders_can_be_named_by(self.max_nameable_universe())
     }
 
     /// If this SCC reaches a placeholder it can't name, return it.
@@ -157,7 +157,8 @@ impl scc::Annotation for RegionTracker {
     }
 
     fn update_reachable(&mut self, other: &Self) {
-        self.max_nameable_universe = self.max_nameable_universe.min(other.max_nameable_universe);
+        self.min_max_nameable_universe =
+            self.min_max_nameable_universe.min(other.min_max_nameable_universe);
         match (self.reachable_placeholders.as_mut(), other.reachable_placeholders.as_ref()) {
             (None, None) | (Some(_), None) => (),
             (None, Some(theirs)) => self.reachable_placeholders = Some(*theirs),
@@ -321,6 +322,7 @@ pub(crate) fn rewrite_placeholder_outlives<'tcx>(
     // recompute SCCs.
     let mut added_constraints = false;
 
+    let definitions = annotations.definitions;
     let annotations = &annotations.scc_to_annotation;
 
     for scc in sccs.all_sccs() {
@@ -330,10 +332,20 @@ pub(crate) fn rewrite_placeholder_outlives<'tcx>(
         }
 
         let annotation = annotations[scc];
+        debug!(?annotation);
 
         let Some((max_u, max_u_rvid)) = annotation.unnameable_placeholder() else {
             continue;
         };
+
+        // There is no point in forcing `'p: 'static` for a placeholder; that never works.
+        // Moreover, the ways this could have happend already error:
+        // 1. `'p: 'r` where `'r` is a different placeholder or a free region.
+        // 2. `'p: 'e` where `'e` is an existential that can't name `'p`.
+        if let Representative::Placeholder(p) = annotation.representative {
+            debug!("Skipping placeholder {p:?}: it already has some error!");
+            continue;
+        }
 
         debug!(
             "Placeholder universe {max_u:?} is too large for its SCC, represented by {:?}",
@@ -344,25 +356,18 @@ pub(crate) fn rewrite_placeholder_outlives<'tcx>(
         // That constraint is annotated with some placeholder `unnameable` where
         // `unnameable` is unnameable from `r` and there is a path in the constraint graph
         // between them.
-        //
-        // There is one exception; if some other region in this SCC can't name `'r`, then
-        // we pick the region with the smallest universe in the SCC, so that a path can
-        // always start in `'r` to find a motivation that isn't cyclic.
-        let blame_to = if annotation.representative.rvid() == max_u_rvid {
-            // Assertion: the region that lowered our universe is an existential one and we are a placeholder!
 
-            // The SCC's representative is not nameable from some region
-            // that ends up in the SCC.
-            let small_universed_rvid = annotation.max_nameable_universe.1;
-            debug!(
-                "{small_universed_rvid:?} lowered our universe to {:?}",
-                annotation.max_nameable_universe()
-            );
-            small_universed_rvid
-        } else {
-            // `max_u_rvid` is not nameable by the SCC's representative.
-            max_u_rvid
-        };
+        let blame_to = max_u_rvid;
+        assert!(
+            matches!(definitions[blame_to].origin, NllRegionVariableOrigin::Placeholder(_)),
+            "{blame_to:?} should have been a placeholder!"
+        );
+        // We avoid this case because the representative isn't a placeholder!
+        assert!(
+            max_u_rvid != annotation.representative.rvid(),
+            "Would have added a cyclic constraint to/from {:?}. This should never happen!",
+            annotation.representative
+        );
 
         // FIXME: if we can extract a useful blame span here, future error
         // reporting and constraint search can be simplified. This can be done
